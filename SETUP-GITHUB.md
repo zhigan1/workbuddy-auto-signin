@@ -7,32 +7,35 @@
 
 ## 设置步骤
 
-### 1. 获取登录凭据
+### 1. 从浏览器登录抓包提取（推荐，新版桌面端已加密本地文件）
 
-在本机打开终端，执行以下命令获取凭据 JSON：
+新版 WorkBuddy 桌面端（5.12+）已对本地 `workbuddy-desktop.info` 启用 `$wbEncrypted` 加密，无法直接读取明文。推荐通过浏览器导出 `.har` 后用配套脚本一键生成 `WORKBUDDY_ACCOUNTS`：
 
-**Windows (PowerShell):**
+1. 在浏览器打开 `https://www.workbuddy.cn` 登录页完成登录（先按 `F12` 打开开发者工具 → **Network（网络）**，勾选 `Preserve log`）。
+2. 登录完成后，在 Network 面板点击导出 **HAR**（例如保存到 `Downloads\www.workbuddy.cn.har`）。
+3. 在仓库目录运行提取脚本（会自动写入已 gitignore 的 `accounts.generated.json` 并复制到剪贴板）：
+
 ```powershell
-Get-Content "$env:LOCALAPPDATA\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info" -Raw
+# 单账户提取并复制到剪贴板
+node extract-accounts.js --clip
+
+# 追加第 2、3 个账户（分别登录导出 .har 后合并）
+node extract-accounts.js --merge --clip path\to\account2.har
 ```
 
-**macOS/Linux:**
-```bash
-cat ~/Library/Application\ Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info
-# 或
-cat ~/.config/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info
-```
+> ⚠️ 导出的 `.har` 与 `accounts.generated.json` 包含明文令牌，提取并填入 GitHub Secrets 后建议删除 `.har` 文件，切勿上传到公开仓库。
 
-### 2. 提取关键授权信息
-
-从获取的 JSON 中提取以下字段：
+### 2. 提取的关键字段说明
 
 | 字段 | 说明 | 必填 |
 |------|------|------|
-| `account.uid` | 用户 ID | ✅ |
-| `auth.accessToken` | 访问令牌 | ✅ |
-| `account.enterpriseId` | 企业 ID | ❌ |
-| `auth.domain` | 域名 | ❌ |
+| `name` | 账户备注名 | ✅ |
+| `uid` | 用户 ID | ✅ |
+| `accessToken` | 访问令牌 | ✅ |
+| `refreshToken` | 刷新令牌（用于自动续期） | ❌（建议保留） |
+| `enterpriseId` | 企业 ID | ❌ |
+| `domain` | 域名（如 `www.workbuddy.cn`） | ❌ |
+| `endpoint` | 接口地址（默认 `https://www.workbuddy.cn`） | ❌ |
 
 ### 3. 配置多账户
 
@@ -62,8 +65,11 @@ cat ~/.config/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info
 3. 点击 `New repository secret`
 4. 填写：
    - **Name**: `WORKBUDDY_ACCOUNTS`
-   - **Secret**: 粘贴上一步配置好的 JSON 数组
-5. 点击 `Add secret`
+   - **Secret**: 粘贴 `extract-accounts.js --clip` 复制好的 JSON 数组
+5. （可选，强烈推荐 — 实现云端全自动续期）再新增一个 Secret：
+   - **Name**: `GH_PAT`
+   - **Secret**: 填入一个对本仓库拥有 **Actions secrets (Read and write)** 权限的 GitHub Fine-grained PAT。配置后，每次距令牌过期不足 5 天或遇 401 时，工作流会自动调用 `/v2/plugin/auth/token/refresh` 续期并将新 `accessToken` + `refreshToken` 回写进 `WORKBUDDY_ACCOUNTS`。
+6. 点击 `Add secret`
 
 ### 5. 启用 GitHub Actions
 
@@ -105,8 +111,9 @@ cat ~/.config/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info
 
 ### 凭据有效期
 
-- `accessToken` 有效期约 60 天
-- 如果签到失败并返回 `NO_SESSION`，需要重新登录并更新 Secret
+- `accessToken` 有效期约 28 天（`refreshToken` 约 30 天）
+- 如果签到失败并返回 `NO_SESSION`，需要更新 `WORKBUDDY_ACCOUNTS` 中的明文 `accessToken`
+- 注：WorkBuddy 新版桌面端（5.12+）已对本地 `workbuddy-desktop.info` 中的 `accessToken` 启用加密存储（`$wbEncrypted`），直接读取该文件将无法得到明文 Token，需从已登录会话（如网页端请求头 `Authorization: Bearer ...`）中获取明文令牌填入 Secret
 
 ### 多账户安全
 
@@ -122,10 +129,7 @@ A: 更新 `WORKBUDDY_ACCOUNTS` Secret，添加新的账户配置即可。
 
 ### Q: 签到失败，提示 "NO_SESSION"
 
-A: 对应账户的登录态已过期，需要：
-1. 在本机重新登录 WorkBuddy 桌面端
-2. 获取新的凭据
-3. 更新 Secret 中对应账户的 `accessToken`
+A: 对应账户的登录态已过期或本地凭据已加密（`$wbEncrypted`），需要获取新的明文 `accessToken` 并更新 GitHub Secret `WORKBUDDY_ACCOUNTS` 中对应账户的配置（若多账户中任意一个过期，整体任务也会失败）。
 
 ### Q: 可以修改签到时间吗？
 

@@ -23,7 +23,8 @@
  *       "uid": "用户ID",
  *       "accessToken": "访问令牌",
  *       "enterpriseId": "企业ID（可选）",
- *       "domain": "域名（可选）"
+ *       "domain": "域名（可选）",
+ *       "endpoint": "接口域名（可选，默认 https://www.workbuddy.cn）"
  *     },
  *     {
  *       "name": "账户2",
@@ -38,7 +39,8 @@ const path = require("path");
 const https = require("https");
 const os = require("os");
 
-const DEFAULT_ENDPOINT = "https://copilot.tencent.com";
+const DEFAULT_ENDPOINT = "https://www.workbuddy.cn";
+const REFRESH_AHEAD_SECONDS = 5 * 86400; // 距离 JWT 过期不足 5 天时主动用 refreshToken 续期
 const AUTH_BASENAME = path.join(
   "CodeBuddyExtension",
   "Data",
@@ -49,19 +51,35 @@ const AUTH_BASENAME = path.join(
 
 // ── 凭据加载 ──────────────────────────────────────────────
 
+function isEncryptedField(value) {
+  return Boolean(
+    value &&
+      typeof value === "object" &&
+      !Array.isArray(value) &&
+      "$wbEncrypted" in value
+  );
+}
+
 /**
  * 从完整会话 JSON 中提取关键授权信息
  */
 function extractAuthInfo(session, name) {
   const auth = session.auth || {};
   const account = session.account || {};
+  const safeName =
+    typeof name === "string" && name
+      ? name
+      : typeof account.nickname === "string" && account.nickname
+        ? account.nickname
+        : account.uid || "未命名账户";
   return {
-    name: name || account.nickname || account.uid || "未命名账户",
+    name: safeName,
     uid: account.uid,
     accessToken: auth.accessToken,
+    refreshToken: typeof auth.refreshToken === "string" ? auth.refreshToken : null,
     enterpriseId: account.enterpriseId || null,
-    domain: auth.domain || null,
-    endpoint: auth.endpoint || null,
+    domain: typeof auth.domain === "string" ? auth.domain : null,
+    endpoint: typeof auth.endpoint === "string" ? auth.endpoint : null,
   };
 }
 
@@ -77,14 +95,21 @@ function loadAccounts() {
       if (!Array.isArray(accounts)) {
         throw new Error("WORKBUDDY_ACCOUNTS 必须是 JSON 数组");
       }
-      return accounts.map((acc, i) => ({
-        name: acc.name || `账户${i + 1}`,
-        uid: acc.uid,
-        accessToken: acc.accessToken,
-        enterpriseId: acc.enterpriseId || null,
-        domain: acc.domain || null,
-        endpoint: acc.endpoint || null,
-      }));
+      return {
+        fromMultiEnv: true,
+        accounts: accounts.map((acc, i) => ({
+          ...acc,
+          name: typeof acc.name === "string" && acc.name ? acc.name : `账户${i + 1}`,
+          uid: acc.uid,
+          accessToken: acc.accessToken,
+          refreshToken: typeof acc.refreshToken === "string" ? acc.refreshToken : null,
+          enterpriseId: acc.enterpriseId || null,
+          domain: acc.domain || null,
+          endpoint: acc.endpoint || null,
+          deviceToken: acc.deviceToken || null,
+          userAgent: acc.userAgent || null,
+        })),
+      };
     } catch (e) {
       throw new Error(`WORKBUDDY_ACCOUNTS 格式错误: ${e.message}`);
     }
@@ -95,7 +120,7 @@ function loadAccounts() {
   if (sessionEnv) {
     try {
       const session = JSON.parse(sessionEnv);
-      return [extractAuthInfo(session)];
+      return { fromMultiEnv: false, accounts: [extractAuthInfo(session)] };
     } catch (e) {
       throw new Error(`WORKBUDDY_SESSION 格式错误: ${e.message}`);
     }
@@ -109,10 +134,10 @@ function loadAccounts() {
 
   if (authFile) {
     const session = JSON.parse(fs.readFileSync(authFile, "utf-8"));
-    return [extractAuthInfo(session)];
+    return { fromMultiEnv: false, accounts: [extractAuthInfo(session)] };
   }
 
-  return [];
+  return { fromMultiEnv: false, accounts: [] };
 }
 
 function findAuthFile() {
@@ -189,7 +214,7 @@ function get(url, headers) {
  * 脱敏处理：手机号只显示后2位，姓名只显示第一个字
  */
 function maskName(name) {
-  if (!name) return "*";
+  if (typeof name !== "string" || !name) return "*";
   // 手机号：11位数字，只显示后2位
   if (/^\d{11}$/.test(name)) {
     return "**" + name.slice(-2);
@@ -241,13 +266,22 @@ function buildHeaders(account) {
   if (!account.uid || !account.accessToken) {
     throw new Error("缺少 uid 或 accessToken");
   }
+  if (isEncryptedField(account.accessToken)) {
+    throw new Error(
+      "检测到凭据中的 accessToken 已被新版客户端加密（$wbEncrypted），无法直接读取明文，请在 WORKBUDDY_ACCOUNTS 中配置明文 accessToken"
+    );
+  }
+  if (typeof account.accessToken !== "string" || !account.accessToken.trim()) {
+    throw new Error("accessToken 格式无效（必须为非空字符串）");
+  }
 
   const headers = {
     Accept: "application/json",
-    Authorization: `Bearer ${account.accessToken}`,
+    Authorization: `Bearer ${account.accessToken.trim()}`,
     "Content-Type": "application/json",
     "X-User-Id": account.uid,
-    "User-Agent": "WorkBuddy",
+    "User-Agent":
+      account.userAgent || process.env.WORKBUDDY_USER_AGENT || "WorkBuddy",
   };
 
   if (account.enterpriseId) {
@@ -257,6 +291,10 @@ function buildHeaders(account) {
   if (account.domain) {
     headers["X-Domain"] = account.domain;
   }
+  const deviceToken = account.deviceToken || process.env.WORKBUDDY_DEVICE_TOKEN;
+  if (deviceToken) {
+    headers["X-Device-Token"] = deviceToken;
+  }
 
   return headers;
 }
@@ -264,6 +302,73 @@ function buildHeaders(account) {
 function getEndpoint(account) {
   return (
     (account.endpoint || DEFAULT_ENDPOINT).replace(/\/+$/, "")
+  );
+}
+
+function getJwtExp(token) {
+  if (typeof token !== "string") return null;
+  const parts = token.split(".");
+  if (parts.length < 2) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+    return typeof payload.exp === "number" ? payload.exp : null;
+  } catch {
+    return null;
+  }
+}
+
+function shouldProactivelyRefresh(account) {
+  if (typeof account.refreshToken !== "string" || !account.refreshToken.trim()) {
+    return false;
+  }
+  if (typeof account.accessToken !== "string" || !account.accessToken.trim()) {
+    return true;
+  }
+  const exp = getJwtExp(account.accessToken);
+  if (!exp) return false;
+  return exp - Date.now() / 1000 < REFRESH_AHEAD_SECONDS;
+}
+
+async function refreshAccountToken(account) {
+  if (typeof account.refreshToken !== "string" || !account.refreshToken.trim()) {
+    return { ok: false, reason: "未配置 refreshToken" };
+  }
+  const endpoint = getEndpoint(account);
+  const headers = {
+    Accept: "application/json",
+    "Content-Type": "application/json",
+    "X-Refresh-Token": account.refreshToken.trim(),
+    "X-Auth-Refresh-Source": "plugin",
+    "User-Agent": account.userAgent || process.env.WORKBUDDY_USER_AGENT || "WorkBuddy",
+  };
+  if (account.domain) {
+    headers["X-Domain"] = account.domain;
+  }
+  const { status, body } = await post(`${endpoint}/v2/plugin/auth/token/refresh`, headers, {});
+  const data = body && body.data;
+  if (status >= 200 && status < 300 && data && typeof data.accessToken === "string") {
+    account.accessToken = data.accessToken;
+    if (typeof data.refreshToken === "string" && data.refreshToken) {
+      account.refreshToken = data.refreshToken;
+    }
+    return { ok: true };
+  }
+  const msg = (body && body.msg) || (body && body.error) || `HTTP ${status}`;
+  return { ok: false, reason: msg };
+}
+
+function serializeAccountsForSecret(accounts) {
+  return JSON.stringify(
+    accounts.map((acc) => {
+      const out = { name: acc.name, uid: acc.uid, accessToken: acc.accessToken };
+      if (acc.refreshToken) out.refreshToken = acc.refreshToken;
+      if (acc.enterpriseId) out.enterpriseId = acc.enterpriseId;
+      if (acc.domain) out.domain = acc.domain;
+      if (acc.endpoint) out.endpoint = acc.endpoint;
+      if (acc.deviceToken) out.deviceToken = acc.deviceToken;
+      if (acc.userAgent) out.userAgent = acc.userAgent;
+      return out;
+    })
   );
 }
 
@@ -276,10 +381,10 @@ async function runAuto(headers, endpoint) {
   );
 
   if (scode === 401 || scode === 403) {
-    return { code: 1, result: { result: "NO_SESSION", report: `登录态已失效（HTTP ${scode}）` } };
+    return { code: 1, result: { result: "NO_SESSION", report: `登录态已失效（HTTP ${scode}，${endpoint}）` } };
   }
   if (scode < 200 || scode >= 300) {
-    return { code: 1, result: { result: "ERROR", report: `签到接口异常（HTTP ${scode}）` } };
+    return { code: 1, result: { result: "ERROR", report: `签到接口异常（HTTP ${scode}，${endpoint}）` } };
   }
 
   const status = typeof sbody === "object" ? sbody : {};
@@ -303,7 +408,7 @@ async function runAuto(headers, endpoint) {
   }
 
   if (ccode === 401 || ccode === 403) {
-    return { code: 1, result: { result: "NO_SESSION", report: `登录态已失效（HTTP ${ccode}）` } };
+    return { code: 1, result: { result: "NO_SESSION", report: `登录态已失效（HTTP ${ccode}，${endpoint}）` } };
   }
 
   const credit = dig(cbody, "credit");
@@ -401,35 +506,61 @@ async function runGrowth(headers, endpoint) {
 // ── 单账户执行 ──────────────────────────────────────────────
 
 async function runForAccount(account, action) {
+  let tokenRefreshed = false;
+  let refreshError = null;
+
+  if (action === "auto" && shouldProactivelyRefresh(account)) {
+    const ref = await refreshAccountToken(account);
+    if (ref.ok) tokenRefreshed = true;
+    else refreshError = ref.reason;
+  }
+
   let headers;
   try {
     headers = buildHeaders(account);
   } catch (e) {
-    return { code: 1, account: account.name, result: { result: "NO_SESSION", report: e.message } };
+    return { code: 1, account: account.name, tokenRefreshed, result: { result: "NO_SESSION", report: e.message } };
   }
 
   const endpoint = getEndpoint(account);
 
   if (action === "auto") {
-    const { code, result } = await runAuto(headers, endpoint);
-    const { code: gcode, result: gout } = await runGrowth(headers, endpoint);
+    let { code, result } = await runAuto(headers, endpoint);
+    if (result.result === "NO_SESSION" && !tokenRefreshed && account.refreshToken) {
+      const ref = await refreshAccountToken(account);
+      if (ref.ok) {
+        tokenRefreshed = true;
+        headers = buildHeaders(account);
+        ({ code, result } = await runAuto(headers, endpoint));
+      } else {
+        refreshError = ref.reason;
+      }
+    }
+    if (result.result === "NO_SESSION") {
+      if (refreshError) {
+        result.report += `（自动续期失败：${refreshError}）`;
+      }
+      return { code, account: account.name, tokenRefreshed, result };
+    }
+    const { result: gout } = await runGrowth(headers, endpoint);
     result.growth = gout.report;
     if (gout.credits_gained) result.report += "；" + gout.report;
-    return { code, account: account.name, result };
+    if (tokenRefreshed) result.token_refreshed = true;
+    return { code, account: account.name, tokenRefreshed, result };
   }
   if (action === "growth") {
     const { code, result } = await runGrowth(headers, endpoint);
-    return { code, account: account.name, result };
+    return { code, account: account.name, tokenRefreshed, result };
   }
   if (action === "status" || action === "all") {
     const { status: sc, body: sb } = await post(`${endpoint}/v2/billing/meter/checkin-activity-status`, headers);
-    return { code: 0, account: account.name, result: { step: "status", http: sc, body: sb } };
+    return { code: 0, account: account.name, tokenRefreshed, result: { step: "status", http: sc, body: sb } };
   }
   if (action === "claim") {
     const { status: cc, body: cb } = await post(`${endpoint}/v2/billing/meter/daily-checkin`, headers);
-    return { code: 0, account: account.name, result: { step: "claim", http: cc, body: cb } };
+    return { code: 0, account: account.name, tokenRefreshed, result: { step: "claim", http: cc, body: cb } };
   }
-  return { code: 0, account: account.name, result: { result: "UNKNOWN", report: `未知操作: ${action}` } };
+  return { code: 0, account: account.name, tokenRefreshed, result: { result: "UNKNOWN", report: `未知操作: ${action}` } };
 }
 
 // ── 主入口 ──────────────────────────────────────────────
@@ -437,13 +568,14 @@ async function runForAccount(account, action) {
 async function main() {
   const action = process.argv[2] || "auto";
 
-  let accounts;
+  let loaded;
   try {
-    accounts = loadAccounts();
+    loaded = loadAccounts();
   } catch (e) {
     console.log(JSON.stringify({ result: "ERROR", report: e.message }));
     process.exit(1);
   }
+  const { fromMultiEnv, accounts } = loaded;
 
   if (accounts.length === 0) {
     console.log(JSON.stringify({
@@ -456,21 +588,37 @@ async function main() {
   console.error(`[INFO] 共 ${accounts.length} 个账户待处理`);
 
   const results = [];
+  let anyRefreshed = false;
   for (let i = 0; i < accounts.length; i++) {
     const acc = accounts[i];
     const maskedName = maskName(acc.name);
     console.error(`[${i + 1}/${accounts.length}] 正在处理: ${maskedName}`);
 
-    const { code, account, result } = await runForAccount(acc, action);
+    const { result, tokenRefreshed } = await runForAccount(acc, action);
+    if (tokenRefreshed) anyRefreshed = true;
     results.push({ account: maskedName, ...result });
 
-    console.error(`  → ${result.result}: ${result.report || ""}`);
+    const label = result.result || result.step || "DONE";
+    const detail =
+      result.report ||
+      (result.http !== undefined ? `HTTP ${result.http}` : "");
+    console.error(`  → ${label}: ${detail}`);
 
     // 账户间随机延迟 1-3 秒，避免请求过快
     if (i < accounts.length - 1) {
       const delay = 1000 + Math.random() * 2000;
       await new Promise(r => setTimeout(r, delay));
     }
+  }
+
+  // 若有账户刷新了令牌且指定了输出文件，写入最新的 WORKBUDDY_ACCOUNTS 供工作流回写 Secret
+  const updatedFile = process.env.WORKBUDDY_UPDATED_ACCOUNTS_FILE;
+  if (anyRefreshed && fromMultiEnv && updatedFile) {
+    fs.writeFileSync(updatedFile, serializeAccountsForSecret(accounts), {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    console.error(`[INFO] 已将续期后的账户配置写入 ${updatedFile}`);
   }
 
   // 输出汇总

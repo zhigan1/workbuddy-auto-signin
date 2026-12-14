@@ -81,8 +81,10 @@ node signin.js all      # 查签到状态 + 领取
     "name": "账户备注名",
     "uid": "用户ID",
     "accessToken": "访问令牌",
+    "refreshToken": "刷新令牌（可选，配置后可自动续期）",
     "enterpriseId": "企业ID（可选）",
-    "domain": "域名（可选）"
+    "domain": "域名（可选）",
+    "endpoint": "接口域名（可选，默认 https://www.workbuddy.cn）"
   }
 ]
 ```
@@ -106,8 +108,9 @@ node signin.js all      # 查签到状态 + 领取
 ```
 workbuddy-auto-signin/
 ├── .github/workflows/
-│   └── daily-signin.yml    # GitHub Actions 工作流
-├── signin.js               # Node.js 签到脚本（多账户版）
+│   └── daily-signin.yml    # GitHub Actions 工作流（支持自动续期回写 Secret）
+├── extract-accounts.js     # 从浏览器导出的 .har 一键提取 WORKBUDDY_ACCOUNTS
+├── signin.js               # Node.js 签到脚本（多账户 + 自动续期版）
 ├── signin.bat              # Windows 批处理
 ├── SETUP-GITHUB.md         # GitHub Actions 设置指南
 └── README.md               # 本文件
@@ -120,7 +123,7 @@ workbuddy-auto-signin/
 | 现象 | 处理 |
 |---|---|
 | `NO_AUTH` | 设置环境变量或登录 WorkBuddy 桌面端 |
-| `NO_SESSION` | 登录态过期，重新登录桌面端 |
+| `NO_SESSION` | 登录态过期或凭据已被新版桌面端加密（`$wbEncrypted`），需更新明文 `accessToken` |
 | `INACTIVE` | 签到活动未开启，属正常 |
 
 ---

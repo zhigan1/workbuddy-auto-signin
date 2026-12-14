@@ -1,0 +1,6 @@
+*.har
+accounts.generated.json
+accounts*.json
+updated-accounts*.json
+.env
+*.log

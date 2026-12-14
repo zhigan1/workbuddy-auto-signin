@@ -30,7 +30,23 @@ jobs:
         env:
           WORKBUDDY_ACCOUNTS: ${{ secrets.WORKBUDDY_ACCOUNTS }}
           WORKBUDDY_SESSION: ${{ secrets.WORKBUDDY_SESSION }}
+          WORKBUDDY_UPDATED_ACCOUNTS_FILE: /tmp/workbuddy-updated-accounts.json
         run: node signin.js auto
+
+      - name: 回写续期后的 Token 到 Secrets
+        if: always() && secrets.GH_PAT != ''
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          if [ -s /tmp/workbuddy-updated-accounts.json ]; then
+            gh secret set WORKBUDDY_ACCOUNTS --repo "${{ github.repository }}" < /tmp/workbuddy-updated-accounts.json
+            rm -f /tmp/workbuddy-updated-accounts.json
+            echo "🔄 已自动更新 WORKBUDDY_ACCOUNTS Secret"
+          fi
+
+      - name: 清理临时凭据文件
+        if: always()
+        run: rm -f /tmp/workbuddy-updated-accounts.json
 
       - name: 记录签到结果
         if: success()
