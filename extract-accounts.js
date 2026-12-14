@@ -188,7 +188,11 @@ function extractFromHar(harPath) {
 
 function copyToClipboard(text) {
   if (process.platform === "win32") {
-    const res = spawnSync("clip", { input: text, encoding: "utf8" });
+    const b64 = Buffer.from(text, "utf8").toString("base64");
+    const ps = `$t=[System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64}')); Set-Clipboard -Value $t`;
+    const res = spawnSync("powershell", ["-NoProfile", "-Command", ps], {
+      encoding: "utf8",
+    });
     return res.status === 0;
   }
   if (process.platform === "darwin") {
