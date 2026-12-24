@@ -34,14 +34,18 @@ jobs:
         run: node signin.js auto
 
       - name: 回写续期后的 Token 到 Secrets
-        if: always() && secrets.GH_PAT != ''
+        if: always()
         env:
           GH_TOKEN: ${{ secrets.GH_PAT }}
         run: |
           if [ -s /tmp/workbuddy-updated-accounts.json ]; then
-            gh secret set WORKBUDDY_ACCOUNTS --repo "${{ github.repository }}" < /tmp/workbuddy-updated-accounts.json
-            rm -f /tmp/workbuddy-updated-accounts.json
-            echo "🔄 已自动更新 WORKBUDDY_ACCOUNTS Secret"
+            if [ -n "$GH_TOKEN" ]; then
+              gh secret set WORKBUDDY_ACCOUNTS --repo "$GITHUB_REPOSITORY" < /tmp/workbuddy-updated-accounts.json
+              rm -f /tmp/workbuddy-updated-accounts.json
+              echo "🔄 已自动更新 WORKBUDDY_ACCOUNTS Secret"
+            else
+              echo "⚠️ 检测到已续期的 Token，但未配置 GH_PAT Secret，跳过自动回写"
+            fi
           fi
 
       - name: 清理临时凭据文件
